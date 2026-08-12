@@ -1,0 +1,1103 @@
+--========================================================
+-- DEADLY CHAT V2
+-- External WebSocket Relay
+-- Render: https://working-chat.onrender.com
+--========================================================
+
+if not game:IsLoaded() then
+    game.Loaded:Wait()
+end
+
+local Players = game:GetService("Players")
+local CoreGui = game:GetService("CoreGui")
+local TweenService = game:GetService("TweenService")
+local UserInputService = game:GetService("UserInputService")
+local TextService = game:GetService("TextService")
+local HttpService = game:GetService("HttpService")
+
+local player = Players.LocalPlayer
+
+--========================================================
+-- CONFIG
+--========================================================
+
+local WS_URL = "wss://working-chat.onrender.com/chat"
+local ROOM_ID = tostring(game.JobId)
+
+local ADMIN_USER_ID = 10909271675
+
+local MAX_MESSAGE_LENGTH = 180
+local MESSAGE_LIFETIME = 7
+
+local RECONNECT_DELAY = 3
+local CONNECTION_TIMEOUT = 10
+
+--========================================================
+-- STATE
+--========================================================
+
+local socket = nil
+local wsConnected = false
+local connecting = false
+local stopped = false
+
+local connectionGeneration = 0
+
+--========================================================
+-- CLEAN OLD GUI
+--========================================================
+
+pcall(function()
+    local old = CoreGui:FindFirstChild("DeltaSharedChat")
+
+    if old then
+        old:Destroy()
+    end
+end)
+
+--========================================================
+-- PLAYER COLORS
+--========================================================
+
+local playerColors = {}
+
+-- Admin gets one random color every script launch.
+local adminColor = Color3.fromRGB(
+    math.random(100, 255),
+    math.random(100, 255),
+    math.random(100, 255)
+)
+
+local function sameColor(a, b)
+    return
+        math.abs(a.R - b.R) < 0.001 and
+        math.abs(a.G - b.G) < 0.001 and
+        math.abs(a.B - b.B) < 0.001
+end
+
+local function getPlayerColor(userId)
+
+    userId = tostring(userId or "0")
+
+    if not playerColors[userId] then
+
+        local newColor
+
+        repeat
+
+            newColor = Color3.fromRGB(
+                math.random(100, 255),
+                math.random(100, 255),
+                math.random(100, 255)
+            )
+
+        until not sameColor(newColor, adminColor)
+
+        playerColors[userId] = newColor
+
+    end
+
+    return playerColors[userId]
+end
+
+--========================================================
+-- GUI
+--========================================================
+
+local screenGui = Instance.new("ScreenGui")
+screenGui.Name = "DeltaSharedChat"
+screenGui.ResetOnSpawn = false
+screenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+screenGui.Parent = CoreGui
+
+local frame = Instance.new("Frame")
+frame.Name = "Main"
+-- Adjusted size to better match the normal Roblox chat proportions
+frame.Size = UDim2.new(0, 380, 0, 220)
+frame.Position = UDim2.new(0, 25, 0, 130)
+frame.BackgroundColor3 = Color3.fromRGB(18, 18, 25)
+frame.BackgroundTransparency = 0.08
+frame.BorderSizePixel = 0
+frame.Active = true
+frame.Draggable = true
+frame.Parent = screenGui
+
+local frameCorner = Instance.new("UICorner")
+frameCorner.CornerRadius = UDim.new(0, 12)
+frameCorner.Parent = frame
+
+local frameStroke = Instance.new("UIStroke")
+frameStroke.Color = Color3.fromRGB(120, 70, 255)
+frameStroke.Thickness = 1.5
+frameStroke.Transparency = 0.2
+frameStroke.Parent = frame
+
+--========================================================
+-- HEADER
+--========================================================
+
+local title = Instance.new("TextLabel")
+title.Name = "Title"
+title.Size = UDim2.new(1, -75, 0, 28)
+title.Position = UDim2.new(0, 12, 0, 2)
+title.BackgroundTransparency = 1
+title.Text = "⚡ DEADLY CHAT V2"
+title.TextColor3 = Color3.fromRGB(245, 245, 255)
+title.Font = Enum.Font.GothamBold
+title.TextSize = 13
+title.TextXAlignment = Enum.TextXAlignment.Left
+title.Parent = frame
+
+local statusDot = Instance.new("Frame")
+statusDot.Size = UDim2.new(0, 8, 0, 8)
+statusDot.Position = UDim2.new(1, -68, 0, 11)
+statusDot.BackgroundColor3 = Color3.fromRGB(255, 180, 60)
+statusDot.BorderSizePixel = 0
+statusDot.Parent = frame
+
+local statusCorner = Instance.new("UICorner")
+statusCorner.CornerRadius = UDim.new(1, 0)
+statusCorner.Parent = statusDot
+
+local minBtn = Instance.new("TextButton")
+minBtn.Size = UDim2.new(0, 24, 0, 24)
+minBtn.Position = UDim2.new(1, -30, 0, 2)
+minBtn.BackgroundColor3 = Color3.fromRGB(35, 30, 50)
+minBtn.TextColor3 = Color3.fromRGB(220, 200, 255)
+minBtn.Text = "−"
+minBtn.Font = Enum.Font.GothamBold
+minBtn.TextSize = 15
+minBtn.AutoButtonColor = false
+minBtn.Parent = frame
+
+local minCorner = Instance.new("UICorner")
+minCorner.CornerRadius = UDim.new(1, 0)
+minCorner.Parent = minBtn
+
+--========================================================
+-- ROOM LABEL
+--========================================================
+
+local roomLabel = Instance.new("TextLabel")
+roomLabel.Size = UDim2.new(1, -20, 0, 18)
+roomLabel.Position = UDim2.new(0, 10, 0, 27)
+roomLabel.BackgroundTransparency = 1
+roomLabel.Text = "Room: " .. ROOM_ID
+roomLabel.TextColor3 = Color3.fromRGB(125, 125, 145)
+roomLabel.Font = Enum.Font.Gotham
+roomLabel.TextSize = 9
+roomLabel.TextXAlignment = Enum.TextXAlignment.Left
+roomLabel.TextTruncate = Enum.TextTruncate.AtEnd
+roomLabel.Parent = frame
+
+--========================================================
+-- CHAT AREA
+--========================================================
+
+local scrollContainer = Instance.new("Frame")
+scrollContainer.Size = UDim2.new(1, -12, 1, -91)
+scrollContainer.Position = UDim2.new(0, 6, 0, 47)
+scrollContainer.BackgroundColor3 = Color3.fromRGB(8, 8, 13)
+scrollContainer.BackgroundTransparency = 0.25
+scrollContainer.BorderSizePixel = 0
+scrollContainer.Parent = frame
+
+local scrollCorner = Instance.new("UICorner")
+scrollCorner.CornerRadius = UDim.new(0, 8)
+scrollCorner.Parent = scrollContainer
+
+local scroll = Instance.new("ScrollingFrame")
+scroll.Size = UDim2.new(1, -8, 1, -8)
+scroll.Position = UDim2.new(0, 4, 0, 4)
+scroll.BackgroundTransparency = 1
+scroll.BorderSizePixel = 0
+scroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
+scroll.CanvasSize = UDim2.new(0, 0, 0, 0)
+scroll.ScrollBarThickness = 2
+scroll.ScrollBarImageColor3 = Color3.fromRGB(130, 70, 255)
+scroll.Parent = scrollContainer
+
+local layout = Instance.new("UIListLayout")
+layout.SortOrder = Enum.SortOrder.LayoutOrder
+layout.Padding = UDim.new(0, 4)
+layout.Parent = scroll
+
+--========================================================
+-- INPUT
+--========================================================
+
+local inputContainer = Instance.new("Frame")
+inputContainer.Size = UDim2.new(1, -12, 0, 30)
+inputContainer.Position = UDim2.new(0, 6, 1, -36)
+inputContainer.BackgroundColor3 = Color3.fromRGB(25, 25, 34)
+inputContainer.BorderSizePixel = 0
+inputContainer.Parent = frame
+
+local inputCorner = Instance.new("UICorner")
+inputCorner.CornerRadius = UDim.new(0, 8)
+inputCorner.Parent = inputContainer
+
+local inputStroke = Instance.new("UIStroke")
+inputStroke.Color = Color3.fromRGB(60, 55, 80)
+inputStroke.Thickness = 1
+inputStroke.Parent = inputContainer
+
+local box = Instance.new("TextBox")
+box.Size = UDim2.new(1, -25, 1, 0) -- Adjusted slightly to not overlap resize handle
+box.Position = UDim2.new(0, 6, 0, 0)
+box.BackgroundTransparency = 1
+box.ClearTextOnFocus = false
+box.Text = ""
+box.PlaceholderText = "Type message here..."
+box.PlaceholderColor3 = Color3.fromRGB(125, 125, 145)
+box.TextColor3 = Color3.fromRGB(255, 255, 255)
+box.Font = Enum.Font.Gotham
+box.TextSize = 12
+box.TextXAlignment = Enum.TextXAlignment.Left
+box.Parent = inputContainer
+
+--========================================================
+-- RESIZE BUTTON LOGIC
+--========================================================
+
+local resizeBtn = Instance.new("TextButton")
+resizeBtn.Size = UDim2.new(0, 15, 0, 15)
+resizeBtn.Position = UDim2.new(1, -15, 1, -15)
+resizeBtn.BackgroundTransparency = 1
+resizeBtn.Text = "◢"
+resizeBtn.TextColor3 = Color3.fromRGB(120, 70, 255)
+resizeBtn.TextSize = 10
+resizeBtn.ZIndex = 5
+resizeBtn.Parent = frame
+
+local isResizing = false
+local resizeStartMousePos = nil
+local resizeStartFrameSize = nil
+local savedHeight = frame.AbsoluteSize.Y
+
+resizeBtn.InputBegan:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+        isResizing = true
+        resizeStartMousePos = UserInputService:GetMouseLocation()
+        resizeStartFrameSize = frame.AbsoluteSize
+    end
+end)
+
+UserInputService.InputChanged:Connect(function(input)
+    if isResizing and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+        local currentMousePos = UserInputService:GetMouseLocation()
+        local delta = currentMousePos - resizeStartMousePos
+        
+        -- Clamp minimum size to prevent the UI from breaking
+        local newWidth = math.max(250, resizeStartFrameSize.X + delta.X)
+        local newHeight = math.max(150, resizeStartFrameSize.Y + delta.Y)
+        
+        frame.Size = UDim2.new(0, newWidth, 0, newHeight)
+        savedHeight = newHeight
+    end
+end)
+
+UserInputService.InputEnded:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+        isResizing = false
+    end
+end)
+
+--========================================================
+-- STATUS
+--========================================================
+
+local function setStatus(state, extra)
+
+    if state == "connected" then
+
+        statusDot.BackgroundColor3 = Color3.fromRGB(70, 220, 120)
+
+        if extra then
+            title.Text = "⚡ DEADLY CHAT V2 | " .. tostring(extra)
+        else
+            title.Text = "⚡ DEADLY CHAT V2 | Connected"
+        end
+
+    elseif state == "connecting" then
+
+        statusDot.BackgroundColor3 = Color3.fromRGB(255, 180, 60)
+        title.Text = "⚡ DEADLY CHAT V2 | Connecting..."
+
+    elseif state == "disconnected" then
+
+        statusDot.BackgroundColor3 = Color3.fromRGB(255, 70, 70)
+        title.Text = "⚡ DEADLY CHAT V2 | Disconnected"
+
+    elseif state == "error" then
+
+        statusDot.BackgroundColor3 = Color3.fromRGB(255, 70, 70)
+        title.Text = "⚡ DEADLY CHAT V2 | Error"
+
+    else
+
+        statusDot.BackgroundColor3 = Color3.fromRGB(140, 140, 150)
+        title.Text = "⚡ DEADLY CHAT V2 "
+
+    end
+end
+
+--========================================================
+-- CHAT LOG
+--========================================================
+
+local function writeMessage(senderName, senderUserId, text, isSystem)
+
+    text = tostring(text or "")
+
+    if text == "" then
+        return
+    end
+
+    local label = Instance.new("TextLabel")
+
+    label.Size = UDim2.new(1, -4, 0, 0)
+    label.AutomaticSize = Enum.AutomaticSize.Y
+    label.BackgroundTransparency = 1
+    label.TextWrapped = true
+    label.TextXAlignment = Enum.TextXAlignment.Left
+    label.Font = Enum.Font.Gotham
+    label.TextSize = 12
+    label.RichText = true
+
+    if isSystem then
+
+        label.Text =
+            string.format(
+                "<font color=\"rgb(155,155,190)\"><b>%s</b></font>",
+                text
+            )
+
+    elseif tonumber(senderUserId) == ADMIN_USER_ID then
+
+        label.Text =
+            string.format(
+                "<font color=\"rgb(%d,%d,%d)\"><b>Admin:</b></font> " ..
+                "<font color=\"rgb(255,255,255)\">%s:</font> " ..
+                "<font color=\"rgb(255,255,255)\">%s</font>",
+                math.floor(adminColor.R * 255),
+                math.floor(adminColor.G * 255),
+                math.floor(adminColor.B * 255),
+                tostring(senderName),
+                text
+            )
+
+    else
+
+        local c = getPlayerColor(senderUserId)
+
+        label.Text =
+            string.format(
+                "<font color=\"rgb(%d,%d,%d)\">%s</font>" ..
+                "<font color=\"rgb(255,255,255)\">:</font> " ..
+                "<font color=\"rgb(255,255,255)\">%s</font>",
+                math.floor(c.R * 255),
+                math.floor(c.G * 255),
+                math.floor(c.B * 255),
+                tostring(senderName),
+                text
+            )
+    end
+
+    label.Parent = scroll
+
+    task.defer(function()
+
+        if scroll.Parent then
+
+            scroll.CanvasPosition = Vector2.new(
+                0,
+                math.max(
+                    0,
+                    scroll.AbsoluteCanvasSize.Y
+                )
+            )
+
+        end
+
+    end)
+end
+
+--========================================================
+-- OVERHEAD BUBBLE
+--========================================================
+
+local function showOverheadBillboard(targetPlayer, message)
+
+    local character = targetPlayer.Character
+
+    if not character then
+        return
+    end
+
+    local head = character:FindFirstChild("Head")
+
+    if not head then
+        return
+    end
+
+    message = tostring(message or "")
+
+    if message == "" then
+        return
+    end
+
+    message = string.sub(
+        message,
+        1,
+        MAX_MESSAGE_LENGTH
+    )
+
+    local old = head:FindFirstChild("DeltaOverheadChat")
+
+    if old then
+        old:Destroy()
+    end
+
+    local font = Enum.Font.GothamMedium
+    local textSize = 13
+
+    local maxWidth = 180
+
+    local bounds = TextService:GetTextSize(
+        message,
+        textSize,
+        font,
+        Vector2.new(maxWidth, 1000)
+    )
+
+    local width = math.clamp(
+        bounds.X + 20,
+        50,
+        200
+    )
+
+    local height = math.max(
+        28,
+        bounds.Y + 12
+    )
+
+    local billboard = Instance.new("BillboardGui")
+
+    billboard.Name = "DeltaOverheadChat"
+    billboard.Size = UDim2.new(
+        0,
+        math.ceil(width),
+        0,
+        math.ceil(height)
+    )
+
+    billboard.StudsOffset = Vector3.new(
+        0,
+        2.8,
+        0
+    )
+
+    billboard.AlwaysOnTop = true
+    billboard.LightInfluence = 0
+    billboard.MaxDistance = 55
+    billboard.Adornee = head
+    billboard.Parent = head
+
+    local background = Instance.new("Frame")
+
+    background.Size = UDim2.fromScale(1, 1)
+    background.BackgroundColor3 = Color3.fromRGB(248, 248, 252)
+    background.BorderSizePixel = 0
+    background.Parent = billboard
+
+    local corner = Instance.new("UICorner")
+    corner.CornerRadius = UDim.new(0, 10)
+    corner.Parent = background
+
+    local stroke = Instance.new("UIStroke")
+    stroke.Color = Color3.fromRGB(210, 210, 225)
+    stroke.Thickness = 1
+    stroke.Parent = background
+
+    local label = Instance.new("TextLabel")
+
+    label.Size = UDim2.new(1, -12, 1, 0)
+    label.Position = UDim2.new(0, 6, 0, 0)
+    label.BackgroundTransparency = 1
+    label.Text = message
+    label.TextColor3 = Color3.fromRGB(20, 20, 25)
+    label.TextWrapped = true
+    label.TextSize = textSize
+    label.Font = font
+    label.TextXAlignment = Enum.TextXAlignment.Center
+    label.TextYAlignment = Enum.TextYAlignment.Center
+    label.Parent = background
+
+    task.delay(MESSAGE_LIFETIME, function()
+
+        if billboard and billboard.Parent then
+            billboard:Destroy()
+        end
+
+    end)
+end
+
+--========================================================
+-- WEBSOCKET API DETECTION
+--========================================================
+
+local function createSocket()
+
+    if type(WebSocket) == "table"
+        and type(WebSocket.connect) == "function" then
+
+        return WebSocket.connect(WS_URL)
+    end
+
+    if type(websocket) == "table"
+        and type(websocket.connect) == "function" then
+
+        return websocket.connect(WS_URL)
+    end
+
+    error(
+        "No supported WebSocket.connect API was found."
+    )
+end
+
+--========================================================
+-- SOCKET EVENT CONNECTION
+--========================================================
+
+local function connectEvent(socketObject, eventName, callback)
+
+    local event = socketObject[eventName]
+
+    if event == nil then
+        return false
+    end
+
+    if type(event.Connect) == "function" then
+        event:Connect(callback)
+        return true
+    end
+
+    return false
+end
+
+--========================================================
+-- CONNECT
+--========================================================
+
+local function connectWebSocket()
+
+    if stopped
+        or connecting
+        or wsConnected then
+
+        return
+    end
+
+    connecting = true
+    connectionGeneration += 1
+
+    local thisGeneration = connectionGeneration
+
+    setStatus("connecting")
+
+    local success, result = pcall(
+        createSocket
+    )
+
+    if not success or not result then
+
+        connecting = false
+        wsConnected = false
+        socket = nil
+
+        setStatus("error")
+
+        task.delay(
+            RECONNECT_DELAY,
+            function()
+
+                if not stopped
+                    and thisGeneration ==
+                        connectionGeneration then
+
+                    connectWebSocket()
+                end
+
+            end
+        )
+
+        return
+    end
+
+    socket = result
+
+    local opened = false
+
+    local function handleOpen()
+
+        if stopped then
+            return
+        end
+
+        if opened then
+            return
+        end
+
+        opened = true
+        connecting = false
+        wsConnected = true
+
+        setStatus("connected")
+
+        local joinPacket = {
+            type = "join",
+            roomId = ROOM_ID,
+            playerId = tostring(player.UserId),
+            displayName = tostring(player.DisplayName)
+        }
+
+        local encoded = HttpService:JSONEncode(
+            joinPacket
+        )
+
+        local sent, sendError = pcall(
+            function()
+                socket:Send(encoded)
+            end
+        )
+
+        if not sent then
+
+            wsConnected = false
+            connecting = false
+
+            setStatus("error")
+
+        end
+    end
+
+    local openConnected =
+        connectEvent(
+            socket,
+            "OnOpen",
+            handleOpen
+        )
+
+    if not openConnected then
+        task.defer(handleOpen)
+    end
+
+    --====================================================
+    -- MESSAGE
+    --====================================================
+
+    connectEvent(
+        socket,
+        "OnMessage",
+        function(rawMessage)
+
+            local ok, data = pcall(
+                function()
+
+                    return HttpService:JSONDecode(
+                        tostring(rawMessage)
+                    )
+
+                end
+            )
+
+            if not ok
+                or type(data) ~= "table" then
+
+                return
+            end
+
+            if data.type == "joined" then
+
+                local online =
+                    tonumber(data.online) or 1
+
+                setStatus(
+                    "connected",
+                    "Online: " .. tostring(online)
+                )
+
+                return
+            end
+
+            if data.type == "presence" then
+
+                local online =
+                    tonumber(data.online) or 0
+
+                setStatus(
+                    "connected",
+                    "Online: " .. tostring(online)
+                )
+
+                return
+            end
+
+            if data.type == "chat" then
+
+                local senderId =
+                    tonumber(data.playerId)
+
+                local senderName =
+                    tostring(
+                        data.displayName or "Player"
+                    )
+
+                local message =
+                    tostring(
+                        data.text or ""
+                    )
+
+                if senderId == player.UserId then
+                    return
+                end
+
+                writeMessage(
+                    senderName,
+                    senderId or 0,
+                    message,
+                    false
+                )
+
+                if senderId then
+
+                    local sender =
+                        Players:GetPlayerByUserId(
+                            senderId
+                        )
+
+                    if sender then
+
+                        showOverheadBillboard(
+                            sender,
+                            message
+                        )
+
+                    end
+
+                end
+
+                return
+            end
+
+            if data.type == "error" then
+                return
+            end
+
+        end
+    )
+
+    --====================================================
+    -- CLOSE
+    --====================================================
+
+    connectEvent(
+        socket,
+        "OnClose",
+        function()
+
+            wsConnected = false
+            connecting = false
+            socket = nil
+
+            if stopped then
+                return
+            end
+
+            setStatus("disconnected")
+
+            task.delay(
+                RECONNECT_DELAY,
+                function()
+
+                    if not stopped then
+                        connectWebSocket()
+                    end
+
+                end
+            )
+
+        end
+    )
+
+    --====================================================
+    -- ERROR
+    --====================================================
+
+    connectEvent(
+        socket,
+        "OnError",
+        function(errorMessage)
+
+            if stopped then
+                return
+            end
+
+        end
+    )
+
+    --====================================================
+    -- CONNECTION TIMEOUT
+    --====================================================
+
+    task.delay(
+        CONNECTION_TIMEOUT,
+        function()
+
+            if stopped then
+                return
+            end
+
+            if thisGeneration ~= connectionGeneration then
+                return
+            end
+
+            if not wsConnected then
+
+                connecting = false
+
+                if socket then
+
+                    pcall(function()
+                        socket:Close()
+                    end)
+
+                end
+
+                socket = nil
+
+                setStatus("disconnected")
+
+                task.delay(
+                    RECONNECT_DELAY,
+                    function()
+
+                        if not stopped then
+                            connectWebSocket()
+                        end
+
+                    end
+                )
+
+            end
+
+        end
+    )
+end
+
+--========================================================
+-- SEND
+--========================================================
+
+local function sendChatMessage(message)
+
+    message = tostring(message or "")
+
+    message = message:match(
+        "^%s*(.-)%s*$"
+    )
+
+    if message == "" then
+        return
+    end
+
+    if #message > MAX_MESSAGE_LENGTH then
+
+        message = string.sub(
+            message,
+            1,
+            MAX_MESSAGE_LENGTH
+        )
+
+    end
+
+    if not wsConnected
+        or not socket then
+
+        connectWebSocket()
+
+        return
+    end
+
+    local packet = {
+        type = "chat",
+        text = message
+    }
+
+    local encoded =
+        HttpService:JSONEncode(packet)
+
+    local success, errorMessage = pcall(
+        function()
+            socket:Send(encoded)
+        end
+    )
+
+    if not success then
+
+        wsConnected = false
+
+        setStatus("disconnected")
+
+        return
+    end
+
+    -- Local echo
+    writeMessage(
+        player.DisplayName,
+        player.UserId,
+        message,
+        false
+    )
+
+    showOverheadBillboard(
+        player,
+        message
+    )
+end
+
+--========================================================
+-- INPUT
+--========================================================
+
+box.Focused:Connect(function()
+
+    inputStroke.Color =
+        Color3.fromRGB(145, 80, 255)
+
+    inputStroke.Thickness = 1.5
+
+end)
+
+box.FocusLost:Connect(function(enterPressed)
+
+    inputStroke.Color =
+        Color3.fromRGB(60, 55, 80)
+
+    inputStroke.Thickness = 1
+
+    if enterPressed then
+
+        local message = box.Text
+
+        box.Text = ""
+
+        sendChatMessage(message)
+
+    end
+
+end)
+
+--========================================================
+-- MINIMIZE
+--========================================================
+
+local minimized = false
+
+minBtn.MouseButton1Click:Connect(function()
+
+    minimized = not minimized
+
+    if minimized then
+
+        -- Update savedHeight dynamically right before minimizing
+        savedHeight = frame.AbsoluteSize.Y
+
+        scrollContainer.Visible = false
+        inputContainer.Visible = false
+        roomLabel.Visible = false
+        resizeBtn.Visible = false
+
+        minBtn.Text = "+"
+
+        TweenService:Create(
+            frame,
+            TweenInfo.new(
+                0.2,
+                Enum.EasingStyle.Quad
+            ),
+            {
+                Size = UDim2.new(
+                    0,
+                    frame.AbsoluteSize.X,
+                    0,
+                    32
+                )
+            }
+        ):Play()
+
+    else
+
+        scrollContainer.Visible = true
+        inputContainer.Visible = true
+        roomLabel.Visible = true
+        resizeBtn.Visible = true
+
+        minBtn.Text = "−"
+
+        TweenService:Create(
+            frame,
+            TweenInfo.new(
+                0.2,
+                Enum.EasingStyle.Quad
+            ),
+            {
+                Size = UDim2.new(
+                    0,
+                    frame.AbsoluteSize.X,
+                    0,
+                    savedHeight
+                )
+            }
+        ):Play()
+
+    end
+
+end)
+
+--========================================================
+-- START
+--========================================================
+
+task.spawn(function()
+
+    task.wait(0.5)
+
+    connectWebSocket()
+
+end)
+
+--========================================================
+-- CLEANUP
+--========================================================
+
+screenGui.Destroying:Connect(function()
+
+    stopped = true
+    wsConnected = false
+    connecting = false
+
+    connectionGeneration += 1
+
+    if socket then
+
+        pcall(function()
+            socket:Close()
+        end)
+
+        socket = nil
+
+    end
+
+end)
